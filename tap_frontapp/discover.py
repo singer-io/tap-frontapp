@@ -1,17 +1,23 @@
 """Discovery module for the FrontApp tap."""
 
+import datetime
 import sys
+import backoff
 import requests
 import singer
 from singer import metadata
 from singer.catalog import Catalog, CatalogEntry, Schema
 from .schemas import get_schemas, STATIC_SCHEMA_STREAM_IDS
-from .http import FrontappForbiddenError
+from .http import FrontappForbiddenError, MetricsRateLimitException, RateLimitException
 from .streams import METRIC_API_PATH
 
 LOGGER = singer.get_logger()
 
 
+@backoff.on_exception(
+    backoff.constant, (RateLimitException, MetricsRateLimitException),
+    max_tries=5, interval=60, jitter=None,
+)
 def _check_stream_access(client, stream_name):
     """
     Probe a stream's API endpoint for read access.
@@ -34,6 +40,23 @@ def _check_stream_access(client, stream_name):
         return False
 
 
+@backoff.on_exception(
+    backoff.constant, (RateLimitException, MetricsRateLimitException),
+    max_tries=5, interval=60, jitter=None,
+)
+def _check_analytics_access(client):
+    """Verify report creation is available to the supplied credentials."""
+    end = datetime.datetime.now(datetime.timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    start = end - datetime.timedelta(days=1)
+    client.create_report('/analytics/reports', data={
+        'start': int(start.timestamp()),
+        'end': int(end.timestamp()),
+        'metrics': ['num_messages_received'],
+    })
+
+
 def _apply_access_checks(client, schemas: dict, field_metadata: dict) -> None:
     """
     Probe each stream for read access and remove inaccessible streams
@@ -54,6 +77,13 @@ def _apply_access_checks(client, schemas: dict, field_metadata: dict) -> None:
         raise FrontappForbiddenError(
             "No streams are accessible. Ensure the credentials have read permission for at least one stream."
         )
+
+    try:
+        _check_analytics_access(client)
+    except FrontappForbiddenError as exc:
+        raise FrontappForbiddenError(
+            "Analytics reports are inaccessible. Ensure the credentials have the analytics:read scope."
+        ) from exc
 
     if inaccessible_streams:
         LOGGER.warning(
