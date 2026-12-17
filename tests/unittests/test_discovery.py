@@ -12,6 +12,7 @@ from tap_frontapp.discover import (
     discover,
     validate_credentials,
     _check_stream_access,
+    _check_analytics_access,
     _apply_access_checks,
 )
 from tap_frontapp.streams import METRIC_API_PATH
@@ -204,7 +205,7 @@ class TestCheckStreamAccess(unittest.TestCase):
         result = _check_stream_access(mock_client, "accounts_table")
         self.assertTrue(result)
         mock_client.request.assert_called_once_with(
-            'get', "https://api2.frontapp.com/accounts"
+            'get', "https://api2.frontapp.com/accounts", max_retry_after=60
         )
 
     def test_forbidden_stream_returns_false(self):
@@ -251,6 +252,113 @@ class TestCheckStreamAccess(unittest.TestCase):
 
         self.assertTrue(_check_stream_access(client, "accounts_table"))
         self.assertEqual(mock_request.call_count, 3)
+
+    @patch("time.sleep")
+    @patch("tap_frontapp.http.requests.request")
+    def test_retry_after_above_threshold_fails_immediately(self, mock_request, mock_sleep):
+        """An excessive Retry-After is not slept through by either retry layer."""
+        for retry_after in ("61", "60.5"):
+            with self.subTest(retry_after=retry_after):
+                mock_request.reset_mock()
+                mock_sleep.reset_mock()
+                limited = MagicMock(status_code=429, text="rate limited")
+                limited.headers = {
+                    "X-Ratelimit-Remaining": "1", "X-Ratelimit-Reset": "0",
+                    "retry-after": retry_after,
+                }
+                mock_request.return_value = limited
+
+                with self.assertRaises(RateLimitException):
+                    _check_stream_access(Client({"token": "test-token"}), "accounts_table")
+
+                mock_request.assert_called_once()
+                mock_sleep.assert_not_called()
+
+    @patch("time.sleep")
+    @patch("tap_frontapp.http.requests.request")
+    def test_retry_after_at_threshold_is_retried(self, mock_request, mock_sleep):
+        """A Retry-After at the threshold is honored before retrying."""
+        limited = MagicMock(status_code=429, text="rate limited")
+        limited.headers = {
+            "X-Ratelimit-Remaining": "1", "X-Ratelimit-Reset": "0", "retry-after": "60",
+        }
+        success = MagicMock(status_code=200)
+        success.headers = {"X-Ratelimit-Remaining": "1", "X-Ratelimit-Reset": "0"}
+        mock_request.side_effect = [limited, success]
+
+        self.assertTrue(_check_stream_access(Client({"token": "test-token"}), "accounts_table"))
+        self.assertEqual(mock_request.call_count, 2)
+        mock_sleep.assert_called_once_with(60)
+
+    @patch("time.sleep")
+    @patch("tap_frontapp.http.requests.request")
+    def test_missing_or_invalid_retry_after_uses_default(self, mock_request, mock_sleep):
+        """Missing and invalid retry delays fall back to 60 seconds."""
+        for retry_after in (None, "invalid", "nan", "-1"):
+            with self.subTest(retry_after=retry_after):
+                mock_request.reset_mock()
+                mock_sleep.reset_mock()
+                limited = MagicMock(status_code=429, text="rate limited")
+                limited.headers = {"X-Ratelimit-Remaining": "1", "X-Ratelimit-Reset": "0"}
+                if retry_after is not None:
+                    limited.headers["retry-after"] = retry_after
+                success = MagicMock(status_code=200)
+                success.headers = {"X-Ratelimit-Remaining": "1", "X-Ratelimit-Reset": "0"}
+                mock_request.side_effect = [limited, success]
+
+                self.assertTrue(_check_stream_access(Client({"token": "test-token"}), "accounts_table"))
+                self.assertEqual(mock_request.call_count, 2)
+                mock_sleep.assert_called_once_with(60)
+
+    @patch("tap_frontapp.http.time.time", return_value=1000)
+    @patch("time.sleep")
+    @patch("tap_frontapp.http.requests.request")
+    def test_rate_limit_reset_above_threshold_fails_without_request(
+        self, mock_request, mock_sleep, mock_time
+    ):
+        """A reset wait above the threshold does not bypass the retry limit."""
+        client = Client({"token": "test-token"})
+        client.calls_remaining = 0
+        client.limit_reset = 1060.5
+
+        with self.assertRaises(RateLimitException):
+            _check_stream_access(client, "accounts_table")
+
+        mock_request.assert_not_called()
+        mock_sleep.assert_not_called()
+
+    @patch("tap_frontapp.http.time.time", return_value=1000)
+    @patch("time.sleep")
+    @patch("tap_frontapp.http.requests.request")
+    def test_rate_limit_reset_at_threshold_waits(self, mock_request, mock_sleep, mock_time):
+        """The reset timestamp is interpreted as Unix time and rounded up."""
+        client = Client({"token": "test-token"})
+        client.calls_remaining = 0
+        client.limit_reset = 1059.5
+        mock_request.return_value = MagicMock(status_code=200)
+        mock_request.return_value.headers = {
+            "X-Ratelimit-Remaining": "1", "X-Ratelimit-Reset": "1060",
+        }
+
+        self.assertTrue(_check_stream_access(client, "accounts_table"))
+        mock_request.assert_called_once()
+        mock_sleep.assert_called_once_with(60)
+
+    @patch("time.sleep")
+    @patch("tap_frontapp.http.requests.request")
+    def test_analytics_excessive_retry_after_fails_immediately(self, mock_request, mock_sleep):
+        """Analytics report probes use the same Retry-After threshold."""
+        limited = MagicMock(status_code=429, text="rate limited")
+        limited.headers = {
+            "X-Ratelimit-Remaining": "1", "X-Ratelimit-Reset": "0", "retry-after": "61",
+        }
+        mock_request.return_value = limited
+
+        with self.assertRaises(RateLimitException):
+            _check_analytics_access(Client({"token": "test-token"}))
+
+        mock_request.assert_called_once()
+        mock_sleep.assert_not_called()
 
     def test_unknown_stream_returns_true(self):
         """Test that a stream not in METRIC_API_PATH returns True."""

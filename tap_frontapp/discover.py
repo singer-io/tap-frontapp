@@ -8,15 +8,19 @@ import singer
 from singer import metadata
 from singer.catalog import Catalog, CatalogEntry, Schema
 from .schemas import get_schemas, STATIC_SCHEMA_STREAM_IDS
-from .http import FrontappForbiddenError, MetricsRateLimitException, RateLimitException
+from .http import (
+    FrontappForbiddenError, MetricsRateLimitException, RateLimitException, RetryAfterTooLong,
+)
 from .streams import METRIC_API_PATH
 
 LOGGER = singer.get_logger()
+MAX_DISCOVERY_RETRY_WAIT = 1800
 
 
 @backoff.on_exception(
     backoff.constant, (RateLimitException, MetricsRateLimitException),
-    max_tries=5, interval=60, jitter=None,
+    max_tries=5, interval=MAX_DISCOVERY_RETRY_WAIT, jitter=None,
+    giveup=lambda error: isinstance(error, RetryAfterTooLong),
 )
 def _check_stream_access(client, stream_name):
     """
@@ -29,7 +33,7 @@ def _check_stream_access(client, stream_name):
 
     try:
         url = client.url(path)
-        client.request('get', url)
+        client.request('get', url, max_retry_after=MAX_DISCOVERY_RETRY_WAIT)
         return True
     except FrontappForbiddenError as exc:
         LOGGER.warning(
@@ -42,7 +46,8 @@ def _check_stream_access(client, stream_name):
 
 @backoff.on_exception(
     backoff.constant, (RateLimitException, MetricsRateLimitException),
-    max_tries=5, interval=60, jitter=None,
+    max_tries=5, interval=MAX_DISCOVERY_RETRY_WAIT, jitter=None,
+    giveup=lambda error: isinstance(error, RetryAfterTooLong),
 )
 def _check_analytics_access(client):
     """Verify report creation is available to the supplied credentials."""
@@ -50,7 +55,7 @@ def _check_analytics_access(client):
         hour=0, minute=0, second=0, microsecond=0
     )
     start = end - datetime.timedelta(days=1)
-    client.create_report('/analytics/reports', data={
+    client.create_report('/analytics/reports', max_retry_after=MAX_DISCOVERY_RETRY_WAIT, data={
         'start': int(start.timestamp()),
         'end': int(end.timestamp()),
         'metrics': ['num_messages_received'],

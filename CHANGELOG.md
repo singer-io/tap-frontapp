@@ -1,5 +1,8 @@
 # Changelog
 
+## 3.1.1
+  * Check analytics access and retry rate limits during discovery [#44](https://github.com/singer-io/tap-frontapp/pull/44)
+
 ## 3.1.0
   * Exclude unauthorized streams (403) from catalog during discovery [#42](https://github.com/singer-io/tap-frontapp/pull/42)
 
