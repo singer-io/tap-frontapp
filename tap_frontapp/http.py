@@ -1,4 +1,5 @@
 import json
+import math
 import time
 
 import requests
@@ -13,6 +14,10 @@ LOGGER = singer.get_logger()
 
 class RateLimitException(Exception):
     pass
+
+
+class RetryAfterTooLong(RateLimitException):
+    """Raised when the requested retry delay exceeds the caller's limit."""
 
 
 class MetricsRateLimitException(Exception):
@@ -46,16 +51,22 @@ class Client(object):
         while True:
             yield self._retry_after
 
-    def request(self, method, url, **kwargs):
+    def request(self, method, url, max_retry_after=None, **kwargs):
         @backoff.on_exception(
             self._rate_limit_backoff,
             RateLimitException,
             max_tries=2,
             jitter=None,
+            giveup=lambda error: isinstance(error, RetryAfterTooLong),
         )
         def _call():
             if self.calls_remaining is not None and self.calls_remaining == 0:
-                wait = self.limit_reset - int(time.monotonic())
+                wait = math.ceil(self.limit_reset - time.time())
+                if max_retry_after is not None and wait > max_retry_after:
+                    raise RetryAfterTooLong(
+                        f"Rate limit reset in {wait} seconds exceeds the "
+                        f"{max_retry_after}-second limit"
+                    )
                 if 0 < wait <= 300:
                     time.sleep(wait)
 
@@ -76,16 +87,21 @@ class Client(object):
                 response = requests.request(method, url, **kwargs)
 
             self.calls_remaining = int(response.headers['X-Ratelimit-Remaining'])
-            self.limit_reset = int(float(response.headers['X-Ratelimit-Reset']))
+            self.limit_reset = float(response.headers['X-Ratelimit-Reset'])
 
             if response.status_code in [429, 503]:
                 try:
-                    self._retry_after = int(
-                        float(response.headers.get("retry-after", RETRY_RATE_LIMIT))
-                    )
+                    self._retry_after = float(response.headers.get("retry-after", RETRY_RATE_LIMIT))
+                    if not math.isfinite(self._retry_after) or self._retry_after < 0:
+                        self._retry_after = RETRY_RATE_LIMIT
                 except (TypeError, ValueError):
                     self._retry_after = RETRY_RATE_LIMIT
 
+                if max_retry_after is not None and self._retry_after > max_retry_after:
+                    raise RetryAfterTooLong(
+                        f"Retry-After {self._retry_after} seconds exceeds the "
+                        f"{max_retry_after}-second limit: {response.text}"
+                    )
                 raise RateLimitException(response.text)
             if response.status_code == 423:
                 raise MetricsRateLimitException()

@@ -5,11 +5,14 @@ from unittest.mock import MagicMock, patch
 
 import requests
 
-from tap_frontapp.http import FrontappForbiddenError, Client
+from tap_frontapp.http import (
+    FrontappForbiddenError, Client, MetricsRateLimitException, RateLimitException,
+)
 from tap_frontapp.discover import (
     discover,
     validate_credentials,
     _check_stream_access,
+    _check_analytics_access,
     _apply_access_checks,
 )
 from tap_frontapp.streams import METRIC_API_PATH
@@ -202,7 +205,7 @@ class TestCheckStreamAccess(unittest.TestCase):
         result = _check_stream_access(mock_client, "accounts_table")
         self.assertTrue(result)
         mock_client.request.assert_called_once_with(
-            'get', "https://api2.frontapp.com/accounts"
+            'get', "https://api2.frontapp.com/accounts", max_retry_after=1800
         )
 
     def test_forbidden_stream_returns_false(self):
@@ -213,6 +216,149 @@ class TestCheckStreamAccess(unittest.TestCase):
 
         result = _check_stream_access(mock_client, "accounts_table")
         self.assertFalse(result)
+
+    @patch("time.sleep")
+    def test_rate_limited_stream_is_retried(self, mock_sleep):
+        """A transient rate limit does not prevent discovery."""
+        mock_client = MagicMock()
+        mock_client.request.side_effect = [RateLimitException("429"), MagicMock()]
+
+        self.assertTrue(_check_stream_access(mock_client, "accounts_table"))
+        self.assertEqual(mock_client.request.call_count, 2)
+
+    @patch("time.sleep")
+    def test_persistent_rate_limit_is_not_treated_as_forbidden(self, mock_sleep):
+        """Exhausted rate-limit retries do not exclude an accessible stream."""
+        mock_client = MagicMock()
+        mock_client.request.side_effect = RateLimitException("429")
+
+        with self.assertRaises(RateLimitException):
+            _check_stream_access(mock_client, "accounts_table")
+
+        self.assertEqual(mock_client.request.call_count, 5)
+
+    @patch("time.sleep")
+    @patch("tap_frontapp.http.requests.request")
+    def test_rate_limit_retries_after_client_exhaustion(self, mock_request, mock_sleep):
+        """Discovery retries after the HTTP client's own 429 retries are exhausted."""
+        limited = MagicMock(status_code=429, text="rate limited")
+        limited.headers = {
+            "X-Ratelimit-Remaining": "1", "X-Ratelimit-Reset": "0", "retry-after": "0",
+        }
+        success = MagicMock(status_code=200)
+        success.headers = {"X-Ratelimit-Remaining": "1", "X-Ratelimit-Reset": "0"}
+        mock_request.side_effect = [limited, limited, success]
+        client = Client({"token": "test-token"})
+
+        self.assertTrue(_check_stream_access(client, "accounts_table"))
+        self.assertEqual(mock_request.call_count, 3)
+
+    @patch("time.sleep")
+    @patch("tap_frontapp.http.requests.request")
+    def test_retry_after_above_threshold_fails_immediately(self, mock_request, mock_sleep):
+        """An excessive Retry-After is not slept through by either retry layer."""
+        for retry_after in ("1801", "1800.5"):
+            with self.subTest(retry_after=retry_after):
+                mock_request.reset_mock()
+                mock_sleep.reset_mock()
+                limited = MagicMock(status_code=429, text="rate limited")
+                limited.headers = {
+                    "X-Ratelimit-Remaining": "1", "X-Ratelimit-Reset": "0",
+                    "retry-after": retry_after,
+                }
+                mock_request.return_value = limited
+
+                with self.assertRaises(RateLimitException):
+                    _check_stream_access(Client({"token": "test-token"}), "accounts_table")
+
+                mock_request.assert_called_once()
+                mock_sleep.assert_not_called()
+
+    @patch("time.sleep")
+    @patch("tap_frontapp.http.requests.request")
+    def test_retry_after_at_threshold_is_retried(self, mock_request, mock_sleep):
+        """A Retry-After at the threshold is honored before retrying."""
+        limited = MagicMock(status_code=429, text="rate limited")
+        limited.headers = {
+            "X-Ratelimit-Remaining": "1", "X-Ratelimit-Reset": "0", "retry-after": "1800",
+        }
+        success = MagicMock(status_code=200)
+        success.headers = {"X-Ratelimit-Remaining": "1", "X-Ratelimit-Reset": "0"}
+        mock_request.side_effect = [limited, success]
+
+        self.assertTrue(_check_stream_access(Client({"token": "test-token"}), "accounts_table"))
+        self.assertEqual(mock_request.call_count, 2)
+        mock_sleep.assert_called_once_with(1800)
+
+    @patch("time.sleep")
+    @patch("tap_frontapp.http.requests.request")
+    def test_missing_or_invalid_retry_after_uses_default(self, mock_request, mock_sleep):
+        """Missing and invalid retry delays fall back to 60 seconds."""
+        for retry_after in (None, "invalid", "nan", "-1"):
+            with self.subTest(retry_after=retry_after):
+                mock_request.reset_mock()
+                mock_sleep.reset_mock()
+                limited = MagicMock(status_code=429, text="rate limited")
+                limited.headers = {"X-Ratelimit-Remaining": "1", "X-Ratelimit-Reset": "0"}
+                if retry_after is not None:
+                    limited.headers["retry-after"] = retry_after
+                success = MagicMock(status_code=200)
+                success.headers = {"X-Ratelimit-Remaining": "1", "X-Ratelimit-Reset": "0"}
+                mock_request.side_effect = [limited, success]
+
+                self.assertTrue(_check_stream_access(Client({"token": "test-token"}), "accounts_table"))
+                self.assertEqual(mock_request.call_count, 2)
+                mock_sleep.assert_called_once_with(60)
+
+    @patch("tap_frontapp.http.time.time", return_value=1000)
+    @patch("time.sleep")
+    @patch("tap_frontapp.http.requests.request")
+    def test_rate_limit_reset_above_threshold_fails_without_request(
+        self, mock_request, mock_sleep, mock_time
+    ):
+        """A reset wait above the threshold does not bypass the retry limit."""
+        client = Client({"token": "test-token"})
+        client.calls_remaining = 0
+        client.limit_reset = 2800.5
+
+        with self.assertRaises(RateLimitException):
+            _check_stream_access(client, "accounts_table")
+
+        mock_request.assert_not_called()
+        mock_sleep.assert_not_called()
+
+    @patch("tap_frontapp.http.time.time", return_value=1000)
+    @patch("time.sleep")
+    @patch("tap_frontapp.http.requests.request")
+    def test_rate_limit_reset_within_threshold_waits(self, mock_request, mock_sleep, mock_time):
+        """The reset timestamp is interpreted as Unix time and rounded up."""
+        client = Client({"token": "test-token"})
+        client.calls_remaining = 0
+        client.limit_reset = 1299.5
+        mock_request.return_value = MagicMock(status_code=200)
+        mock_request.return_value.headers = {
+            "X-Ratelimit-Remaining": "1", "X-Ratelimit-Reset": "1060",
+        }
+
+        self.assertTrue(_check_stream_access(client, "accounts_table"))
+        mock_request.assert_called_once()
+        mock_sleep.assert_called_once_with(300)
+
+    @patch("time.sleep")
+    @patch("tap_frontapp.http.requests.request")
+    def test_analytics_excessive_retry_after_fails_immediately(self, mock_request, mock_sleep):
+        """Analytics report probes use the same Retry-After threshold."""
+        limited = MagicMock(status_code=429, text="rate limited")
+        limited.headers = {
+            "X-Ratelimit-Remaining": "1", "X-Ratelimit-Reset": "0", "retry-after": "1801",
+        }
+        mock_request.return_value = limited
+
+        with self.assertRaises(RateLimitException):
+            _check_analytics_access(Client({"token": "test-token"}))
+
+        mock_request.assert_called_once()
+        mock_sleep.assert_not_called()
 
     def test_unknown_stream_returns_true(self):
         """Test that a stream not in METRIC_API_PATH returns True."""
@@ -259,6 +405,48 @@ class TestApplyAccessChecks(unittest.TestCase):
         schemas = {sid: {"type": "object", "properties": {}} for sid in stream_ids}
         field_metadata = {sid: {(): {"table-key-properties": []}} for sid in stream_ids}
         return schemas, field_metadata
+
+    @patch("tap_frontapp.discover._check_stream_access", return_value=True)
+    def test_forbidden_analytics_prevents_discovery(self, mock_check):
+        """A 403 when creating reports means no analytics stream can sync."""
+        mock_client = MagicMock()
+        mock_client.create_report.side_effect = FrontappForbiddenError("403 Forbidden")
+        schemas, field_metadata = self._make_schemas_and_metadata(STATIC_SCHEMA_STREAM_IDS)
+
+        with self.assertRaisesRegex(FrontappForbiddenError, "analytics:read"):
+            _apply_access_checks(mock_client, schemas, field_metadata)
+
+        mock_client.create_report.assert_called_once()
+        self.assertEqual(mock_client.create_report.call_args.args[0], "/analytics/reports")
+
+    @patch("tap_frontapp.discover._check_stream_access", return_value=True)
+    @patch("time.sleep")
+    def test_analytics_report_rate_limit_is_retried(self, mock_sleep, mock_check):
+        """Report creation retries transient analytics rate limits."""
+        for error in (RateLimitException("429"), MetricsRateLimitException()):
+            with self.subTest(error=type(error).__name__):
+                mock_client = MagicMock()
+                mock_client.create_report.side_effect = [error, "report-url"]
+                schemas, field_metadata = self._make_schemas_and_metadata(STATIC_SCHEMA_STREAM_IDS)
+
+                _apply_access_checks(mock_client, schemas, field_metadata)
+
+                self.assertEqual(mock_client.create_report.call_count, 2)
+                report_data = mock_client.create_report.call_args.kwargs["data"]
+                self.assertEqual(report_data["metrics"], ["num_messages_received"])
+                self.assertEqual(report_data["end"] - report_data["start"], 86400)
+                self.assertNotIn("filters", report_data)
+                self.assertEqual(set(schemas), set(STATIC_SCHEMA_STREAM_IDS))
+
+    @patch("tap_frontapp.discover._check_stream_access", return_value=True)
+    def test_analytics_other_errors_propagate(self, mock_check):
+        """Non-permission errors are not mistaken for forbidden access."""
+        mock_client = MagicMock()
+        mock_client.create_report.side_effect = requests.HTTPError("400")
+        schemas, field_metadata = self._make_schemas_and_metadata(STATIC_SCHEMA_STREAM_IDS)
+
+        with self.assertRaises(requests.HTTPError):
+            _apply_access_checks(mock_client, schemas, field_metadata)
 
     @patch("tap_frontapp.discover._check_stream_access")
     def test_all_streams_accessible(self, mock_check):
